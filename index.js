@@ -23,6 +23,8 @@ module.exports = function(app) {
   var db;
   var suppressedNotificationTypes=[];
   var pushoverIgnoredNotificationTypes=[];
+  var dedupePushoverNotifications = true;
+  var lastPushoverNotificationStates = {};
   var apiKey;
   var userKey;
 
@@ -36,7 +38,10 @@ module.exports = function(app) {
     apiKey = options.apiKey;
     userKey = options.userKey;
     pushoverIgnoredNotificationTypes = normalizeConfiguredPaths(options.pushoverIgnoredPaths);
+    dedupePushoverNotifications = options.dedupePushoverNotifications !== false;
+    lastPushoverNotificationStates = {};
     app.debug(`Pushover ignored notifications: ${pushoverIgnoredNotificationTypes}`);
+    app.debug(`Pushover notification dedupe enabled: ${dedupePushoverNotifications}`);
 
     let dbFile= filePath.join(app.getDataDirPath(), 'notifications.sqlite3');
     db = new sqlite3.Database(dbFile);
@@ -95,6 +100,12 @@ module.exports = function(app) {
           type: 'string',
           title: 'Notification path'
         }
+      },
+      dedupePushoverNotifications: {
+        type: 'boolean',
+        title: 'Suppress repeated Pushover alerts for unchanged notification states',
+        description: 'When enabled, repeated notifications with the same id and state are not sent through Pushover. State changes are still tracked so a clear followed by a new alert can notify again.',
+        default: true
       }
     }
   }
@@ -125,7 +136,7 @@ module.exports = function(app) {
     });
   }
 
-  function updateDatabase(ts, latitude, longitude, type, priority, message) {
+  function updateDatabase(ts, latitude, longitude, type, priority, message, pushoverStateChanged) {
     let now = new Date();
     let limit = now - 15*60*1000;
     let query=`SELECT rowid, * FROM notifications WHERE type='${type}' AND priority='${priority}' AND ts >= ${limit} ORDER BY ts DESC LIMIT 1`;
@@ -137,7 +148,11 @@ module.exports = function(app) {
 	let date = new Date();
         app.setPluginStatus(`${message} at ${date}`);
 	if (priority != "normal") {
-	  sendPushNotification(message, type);
+	  if (pushoverStateChanged) {
+	    sendPushNotification(message, type);
+	  } else {
+	    app.debug(`Notification type ${type} state unchanged for Pushover, not sending push notification`);
+	  }
 	}
       } else {
 	let rowId = data[0].rowid;
@@ -169,7 +184,28 @@ module.exports = function(app) {
     let value = dict.value;
     let ts = Date.now();
     let position = getKeyValue('navigation.position', 60);
-    updateDatabase(ts, position.latitude, position.longitude, path, value.state, value.message);
+    let pushoverStateChanged = updateLastPushoverNotificationState(path, value);
+    updateDatabase(ts, position.latitude, position.longitude, path, value.state, value.message, pushoverStateChanged);
+  }
+
+  function updateLastPushoverNotificationState(path, value) {
+    if (!dedupePushoverNotifications) {
+      return true;
+    }
+    if (!value || typeof value.state === 'undefined') {
+      app.debug(`Notification type ${path} has no state, skipping Pushover state dedupe`);
+      return true;
+    }
+
+    let key = value.id || path;
+    let previousState = lastPushoverNotificationStates[key];
+    lastPushoverNotificationStates[key] = value.state;
+
+    if (previousState === value.state) {
+      app.debug(`Notification type ${path} with key ${key} repeated state ${value.state}, suppressing Pushover repeat`);
+      return false;
+    }
+    return true;
   }
 
   function normalizeConfiguredPaths(paths) {

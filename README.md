@@ -13,3 +13,9 @@ Paths may be entered with or without the `notifications.` prefix, and matching i
 `*` may be used as a wildcard for one path segment. For example, `notifications.electrical.chargers.276.*.Ripple` matches phase-specific Ripple notifications for charger 276.
 
 Paths without wildcards are exact matches. For example, `notifications.electrical.chargers.276.Ripple` matches `notifications.electrical.chargers.276.ripple`, but does not match `notifications.electrical.chargers.276.l2.Ripple`.
+
+## Pushover repeated state suppression
+
+`Suppress repeated Pushover alerts for unchanged notification states` prevents repeated Pushover alerts when a device re-sends the same notification state. The plugin tracks the last state seen for each notification `id`, falling back to the notification path when no `id` is present.
+
+State changes are still tracked even when the new state is not sent through Pushover, so an `alert -> normal -> alert` sequence can notify on the second alert.
