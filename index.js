@@ -22,6 +22,7 @@ module.exports = function(app) {
   var unsubscribes = [];
   var db;
   var suppressedNotificationTypes=[];
+  var pushoverIgnoredNotificationTypes=[];
   var apiKey;
   var userKey;
 
@@ -30,9 +31,12 @@ module.exports = function(app) {
   plugin.description = "Notifications management for SignalK";;
 
   plugin.start = function(options) {
+    options = options || {};
     app.setPluginStatus('No notifications yet');
     apiKey = options.apiKey;
     userKey = options.userKey;
+    pushoverIgnoredNotificationTypes = normalizeConfiguredPaths(options.pushoverIgnoredPaths);
+    app.debug(`Pushover ignored notifications: ${pushoverIgnoredNotificationTypes}`);
 
     let dbFile= filePath.join(app.getDataDirPath(), 'notifications.sqlite3');
     db = new sqlite3.Database(dbFile);
@@ -47,7 +51,7 @@ module.exports = function(app) {
            '                                 type TEXT)');
     db.all('SELECT * from suppressed_notification_types', function(err, data) {
       for (let i in data) {
-        suppressedNotificationTypes.push(data[i].type);
+        suppressedNotificationTypes.push(normalizeNotificationPath(data[i].type));
       }
       app.debug(data);
       app.debug(`Suppressed notifications: ${suppressedNotificationTypes}`);
@@ -82,6 +86,15 @@ module.exports = function(app) {
       userKey: {
         type: 'string',
         title: 'User Key (obtain from pushover.net)'
+      },
+      pushoverIgnoredPaths: {
+        type: 'array',
+        title: 'Notification paths to ignore for Pushover',
+        description: 'Notification paths that should still be tracked by this plugin but should not be sent through Pushover. Enter paths with or without the notifications. prefix.',
+        items: {
+          type: 'string',
+          title: 'Notification path'
+        }
       }
     }
   }
@@ -89,6 +102,10 @@ module.exports = function(app) {
   function sendPushNotification(message, type) {
     if (!(apiKey && userKey)) {
       app.debug('API Key and User Key not configured, not sending push notification');
+      return;
+    }
+    if (isPushoverIgnoredNotificationType(type)) {
+      app.debug(`Notification type ${type} configured to ignore Pushover, not sending push notification`);
       return;
     }
     app.debug('Sending push notification');
@@ -135,8 +152,16 @@ module.exports = function(app) {
   }
 
   function processDelta(data) {
-    let dict = data.updates[0].values[0];
-    let path = dict.path.replace('notifications.','');
+    let dict = data &&
+      data.updates &&
+      data.updates[0] &&
+      data.updates[0].values &&
+      data.updates[0].values[0];
+    if (!dict) {
+      app.debug('Notification update without values, ignoring');
+      return;
+    }
+    let path = normalizeNotificationPath(dict.path);
     if (suppressedNotificationTypes.includes(path)) {
       app.debug(`Notification type ${path} suppressed, ignoring`);
       return;
@@ -145,6 +170,37 @@ module.exports = function(app) {
     let ts = Date.now();
     let position = getKeyValue('navigation.position', 60);
     updateDatabase(ts, position.latitude, position.longitude, path, value.state, value.message);
+  }
+
+  function normalizeConfiguredPaths(paths) {
+    if (!paths) {
+      return [];
+    }
+    if (!Array.isArray(paths)) {
+      paths = [paths];
+    }
+    return paths
+      .map(path => normalizeNotificationPath(path))
+      .filter(path => path.length > 0);
+  }
+
+  function normalizeNotificationPath(path) {
+    return String(path || '').trim().replace(/^notifications\./i, '').toLowerCase();
+  }
+
+  function isPushoverIgnoredNotificationType(type) {
+    let normalizedType = normalizeNotificationPath(type);
+    return pushoverIgnoredNotificationTypes.some(ignoredType => {
+      if (ignoredType.includes('*')) {
+        return wildcardToRegExp(ignoredType).test(normalizedType);
+      }
+      return ignoredType === normalizedType;
+    });
+  }
+
+  function wildcardToRegExp(pattern) {
+    let escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`^${escaped.replace(/\*/g, '[^.]+')}$`);
   }
 
   function getKeyValue(key, maxAge) {
@@ -192,7 +248,7 @@ module.exports = function(app) {
       });
     });
     router.post("/suppressNotificationType", (req, res) => {
-      let type = req.body.type;
+      let type = normalizeNotificationPath(req.body.type);
       app.debug(`Suppressing notifications ${type}`);
       db.run(`DELETE FROM notifications WHERE type="${type}"`);
       let date = new Date();
@@ -204,7 +260,7 @@ module.exports = function(app) {
       });
     });
     router.post("/unSuppressNotificationType", (req, res) => {
-      let type = req.body.type;
+      let type = normalizeNotificationPath(req.body.type);
       app.debug(`Unsuppressing notifications ${type}`);
       db.run(`DELETE FROM suppressed_notification_types WHERE type="${type}"`, function() {
 	let index = suppressedNotificationTypes.indexOf(type);
